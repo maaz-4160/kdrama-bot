@@ -1,10 +1,11 @@
 import os
 import json
-from pymongo import MongoClient
 import uuid
 import asyncio
 import logging
+import threading
 from datetime import datetime
+from http.server import HTTPServer, BaseHTTPRequestHandler
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
@@ -12,38 +13,46 @@ from telegram.ext import (
     MessageHandler, ContextTypes, filters
 )
 from telegram.error import TelegramError, BadRequest
+from pymongo import MongoClient
 
 # =====================================
 # CONFIG
 # =====================================
 
-
 TOKEN = os.getenv("TOKEN")
-import threading
-from http.server import HTTPServer, BaseHTTPRequestHandler
-
-class Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(b"Bot is Live")
-    def log_message(self, *args):
-        pass
-
-def keep_alive():
-    port = int(os.environ.get("PORT", 10000))
-    HTTPServer(("0.0.0.0", port), Handler).serve_forever()
-
-threading.Thread(target=keep_alive, daemon=True).start()
 ADMIN_USERNAME = "FFHACKOFFICIAL1"
-DATA_FILE = "data.json"
+MONGO_URI = os.getenv("MONGO_URI")
+mongo_client = MongoClient(MONGO_URI)
+mongo_col = mongo_client["kdrama_bot"]["state"]
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger(__name__)
 
 
 # =====================================
-# DATABASE
+# KEEP ALIVE PORT SERVER (Render)
+# =====================================
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"Bot is Live")
+
+    def log_message(self, *args):
+        pass
+
+
+def keep_alive():
+    port = int(os.environ.get("PORT", 10000))
+    HTTPServer(("0.0.0.0", port), Handler).serve_forever()
+
+
+threading.Thread(target=keep_alive, daemon=True).start()
+
+
+# =====================================
+# DATABASE (MongoDB only)
 # =====================================
 
 def default_data():
@@ -66,32 +75,34 @@ def default_data():
 
 
 def load_data():
-    if not os.path.exists(DATA_FILE):
-        return default_data()
     try:
-        with open(DATA_FILE, encoding="utf-8") as f:
-            d = json.load(f)
+        doc = mongo_col.find_one({"_id": "main"})
+        if not doc:
+            return default_data()
+        doc.pop("_id", None)
         base = default_data()
         for k, v in base.items():
-            d.setdefault(k, v)
-        return d
+            doc.setdefault(k, v)
+        return doc
     except Exception:
         log.exception("Database error")
         return default_data()
 
 
-data = load_data()
-
-
 def save():
     try:
-        with open(DATA_FILE + ".tmp", "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
-        os.replace(DATA_FILE + ".tmp", DATA_FILE)
+        mongo_col.update_one(
+            {"_id": "main"},
+            {"$set": data},
+            upsert=True
+        )
         return True
     except Exception:
         log.exception("Save error")
         return False
+
+
+data = load_data()
 
 
 def uid():
@@ -116,7 +127,7 @@ def get_item(iid):
 
 
 # =====================================
-# BUG 1 FIX: UNIQUE KEY = category + name
+# UNIQUE KEY = category + name
 # =====================================
 
 def make_key(cat, name):
@@ -229,7 +240,8 @@ def main_menu(is_admin=False):
             InlineKeyboardButton("🕘 History", callback_data="history")
         ],
         [
-            InlineKeyboardButton("📩 Request", callback_data="request")
+            InlineKeyboardButton("📩 Request", callback_data="request"),
+            InlineKeyboardButton("🎲 Random", callback_data="random")
         ]
     ])
     if is_admin:
@@ -274,6 +286,10 @@ def admin_menu():
         [
             InlineKeyboardButton("📊 Stats", callback_data="a:stats"),
             InlineKeyboardButton("🕘 User History", callback_data="a:hist")
+        ],
+        [
+            InlineKeyboardButton("📤 Export Data", callback_data="a:export"),
+            InlineKeyboardButton("📥 Import Data", callback_data="a:import")
         ],
         [InlineKeyboardButton("🔙 Home", callback_data="home")]
     ])
@@ -676,7 +692,7 @@ async def show_admin_history(q):
 
 
 # =====================================
-# BUG 2 FIX: /delete COMMAND
+# DELETE COMMAND
 # =====================================
 
 async def delete_command(update, context):
@@ -749,6 +765,37 @@ async def delete_cmd_confirm(q, iid):
         f"✅ {nm} delete ho gaya.\n\nMy List se bhi remove ho gaya.",
         kb([back("delcmd:home")])
     )
+
+
+# =====================================
+# EXTRA: RANDOM DRAMA + EXPORT/IMPORT
+# =====================================
+
+async def show_random(q):
+    import random
+    iids = list(data["items"].keys())
+    if not iids:
+        await render(q, "❌ Abhi koi drama nahi hai.", kb([back("home")]))
+        return
+    iid = random.choice(iids)
+    await show_item(q, iid)
+
+
+async def export_data(q):
+    try:
+        text = json.dumps(data, indent=2, ensure_ascii=False)
+        if len(text) > 3800:
+            await render(
+                q,
+                "📤 Export data bahut bada hai (3800+ chars).\n"
+                "MongoDB se direct copy karo.",
+                kb([back("admin")])
+            )
+            return
+        await render(q, "📤 EXPORT DATA:\n\n" + text, kb([back("admin")]))
+    except Exception:
+        log.exception("Export error")
+        await render(q, "❌ Export error.", kb([back("admin")]))
 
 
 # =====================================
@@ -857,12 +904,13 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if d == "history":
             await show_history(q, q.from_user.id)
             return
+        if d == "random":
+            await show_random(q)
+            return
         if d.startswith("ahist:"):
             uid_str = d.split(":", 1)[1]
             await show_history(q, int(uid_str))
             return
-
-        # /delete command callbacks
         if d == "delcmd:home":
             rows = []
             for code, name in data["categories"].items():
@@ -882,7 +930,6 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             iid = d.split(":", 2)[2]
             await delete_cmd_confirm(q, iid)
             return
-
         if d.startswith("a:"):
             action = d.split(":", 1)[1]
             if action == "add":
@@ -990,6 +1037,18 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
             if action == "hist":
                 await show_admin_history(q)
+                return
+            if action == "export":
+                await export_data(q)
+                return
+            if action == "import":
+                await render(
+                    q,
+                    "📥 Import ke liye JSON data bhejo.\n"
+                    "Format: pura data JSON object.",
+                    kb([back("admin")])
+                )
+                context.user_data["flow"] = {"step": "import_data"}
                 return
         if d.startswith("addcat:"):
             cat = d.split(":", 1)[1]
@@ -1324,7 +1383,6 @@ async def handle_message(update, context):
             else:
                 await msg.reply_text("Photo bhejo ya skip likho.")
                 return
-            # BUG 1 FIX: key = category + "_" + name
             key = make_key(flow["cat"], flow["name"])
             item = data["items"].get(key)
             if not item:
@@ -1475,6 +1533,22 @@ async def handle_message(update, context):
                 f"Success: {success}\nFailed: {failed}"
             )
             return
+        if step == "import_data":
+            try:
+                new_data = json.loads(txt)
+                if not isinstance(new_data, dict):
+                    raise ValueError()
+                base = default_data()
+                for k, v in base.items():
+                    new_data.setdefault(k, v)
+                data.clear()
+                data.update(new_data)
+                save()
+                context.user_data.pop("flow", None)
+                await msg.reply_text("✅ Data import ho gaya!")
+            except Exception:
+                await msg.reply_text("❌ Invalid JSON. Dobara bhejo.")
+            return
     except Exception:
         log.exception("Message error")
         try:
@@ -1555,7 +1629,6 @@ async def error_handler(update, context):
 # =====================================
 
 def main():
-    
     app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("admin", admin_command))
@@ -1566,7 +1639,7 @@ def main():
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_message))
     app.add_error_handler(error_handler)
     print("K-Drama Bot Started!")
-    print("Database:", DATA_FILE)
+    print("Database: MongoDB")
     app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
 
 
