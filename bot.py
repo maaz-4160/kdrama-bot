@@ -4,7 +4,8 @@ import uuid
 import asyncio
 import logging
 import threading
-from datetime import datetime
+import random
+from datetime import datetime, timedelta
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -16,16 +17,26 @@ from telegram.error import TelegramError, BadRequest
 from pymongo import MongoClient
 
 # =====================================
-# CONFIG
+# CONFIG (from .env)
 # =====================================
 
 TOKEN = os.getenv("TOKEN")
-ADMIN_USERNAME = "FFHACKOFFICIAL1"
+ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "FFHACKOFFICIAL1")
 MONGO_URI = os.getenv("MONGO_URI")
+PORT = int(os.getenv("PORT", 10000))
+BACKUP_HOUR = int(os.getenv("BACKUP_HOUR", 3))  # 3 AM backup
+BACKUP_CHAT_ID = os.getenv("BACKUP_CHAT_ID")  # admin chat id for backup
+
+if not TOKEN or not MONGO_URI:
+    raise SystemExit("❌ TOKEN aur MONGO_URI .env me set karo")
+
 mongo_client = MongoClient(MONGO_URI)
 mongo_col = mongo_client["kdrama_bot"]["state"]
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s"
+)
 log = logging.getLogger(__name__)
 
 
@@ -44,15 +55,14 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def keep_alive():
-    port = int(os.environ.get("PORT", 10000))
-    HTTPServer(("0.0.0.0", port), Handler).serve_forever()
+    HTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
 
 
 threading.Thread(target=keep_alive, daemon=True).start()
 
 
 # =====================================
-# DATABASE (MongoDB only)
+# DATABASE (MongoDB)
 # =====================================
 
 def default_data():
@@ -64,45 +74,62 @@ def default_data():
         "items": {},
         "channels": [],
         "users": [],
+        "blocked": [],
         "requests": [],
         "mylist": {},
         "history": {},
         "views": {},
-        "quality_views": {"480p": 0, "720p": 0, "1080p": 0},
+        "quality_views": {"480p": 0, "720p": 0, "1080p": 0, "4K": 0},
         "delete_time": 30,
-        "admin_id": None
+        "admin_id": None,
+        "force_join": True,
+        "bot_profile": {"photo": None, "about": "K-Drama + Anime Bot"}
     }
 
 
 def load_data():
-    try:
-        doc = mongo_col.find_one({"_id": "main"})
-        if not doc:
-            return default_data()
-        doc.pop("_id", None)
-        base = default_data()
-        for k, v in base.items():
-            doc.setdefault(k, v)
-        return doc
-    except Exception:
-        log.exception("Database error")
-        return default_data()
+    for attempt in range(3):
+        try:
+            doc = mongo_col.find_one({"_id": "main"})
+            if not doc:
+                return default_data()
+            doc.pop("_id", None)
+            base = default_data()
+            for k, v in base.items():
+                doc.setdefault(k, v)
+            return doc
+        except Exception:
+            log.exception("DB load fail attempt %s", attempt + 1)
+            asyncio.run(asyncio.sleep(1))
+    return default_data()
 
 
 def save():
-    try:
-        mongo_col.update_one(
-            {"_id": "main"},
-            {"$set": data},
-            upsert=True
-        )
-        return True
-    except Exception:
-        log.exception("Save error")
-        return False
+    for attempt in range(3):
+        try:
+            mongo_col.update_one(
+                {"_id": "main"},
+                {"$set": data},
+                upsert=True
+            )
+            return True
+        except Exception:
+            log.exception("Save fail attempt %s", attempt + 1)
+            try:
+                asyncio.run(asyncio.sleep(1))
+            except Exception:
+                pass
+    return False
 
 
 data = load_data()
+
+
+# =====================================
+# HELPERS
+# =====================================
+
+QUALITY_LIST = ["480p", "720p", "1080p", "4K"]
 
 
 def uid():
@@ -116,28 +143,26 @@ def admin(user):
     )
 
 
+def is_admin_id(uid_):
+    return data.get("admin_id") and int(uid_) == int(data["admin_id"])
+
+
 def add_user(user):
     if user.id not in data["users"]:
         data["users"].append(user.id)
         save()
 
 
-def get_item(iid):
-    return data["items"].get(iid)
+def norm_name(s):
+    return (s or "").strip().lower()
 
-
-# =====================================
-# UNIQUE KEY = category + name
-# =====================================
 
 def make_key(cat, name):
-    return cat + "_" + name.strip()
+    return cat + "_" + norm_name(name)
 
 
-def get_item_by_name(cat, name):
-    key = make_key(cat, name)
-    item = data["items"].get(key)
-    return key, item
+def get_item(iid):
+    return data["items"].get(iid)
 
 
 def item_name(iid, item=None):
@@ -165,6 +190,31 @@ def item_cat(iid, item=None):
     return "kdrama"
 
 
+def get_available_qualities(item):
+    if not item:
+        return []
+    qs = item.get("qualities", {})
+    return [q for q in QUALITY_LIST if qs.get(q)]
+
+
+def get_missing_qualities(item):
+    if not item:
+        return list(QUALITY_LIST)
+    qs = item.get("qualities", {})
+    return [q for q in QUALITY_LIST if not qs.get(q)]
+
+
+def all_episode_fids(item):
+    fids = set()
+    for ql, eps in item.get("qualities", {}).items():
+        for ep in eps:
+            if isinstance(ep, str):
+                fids.add(ep)
+            elif isinstance(ep, dict):
+                fids.add(ep.get("file_id"))
+    return fids
+
+
 def kb(rows):
     return InlineKeyboardMarkup(rows)
 
@@ -173,8 +223,17 @@ def back(callback):
     return [InlineKeyboardButton("🔙 Back", callback_data=callback)]
 
 
+def cancel_btn():
+    return [InlineKeyboardButton("❌ Cancel", callback_data="cancel_flow")]
+
+
+def error_msg(e):
+    log.exception("Error: %s", e)
+    return "❌ Dobara try karo."
+
+
 # =====================================
-# SAFE SCREEN RENDER
+# SAFE RENDER
 # =====================================
 
 async def render(q, text, markup=None, **kwargs):
@@ -212,8 +271,7 @@ async def render(q, text, markup=None, **kwargs):
 async def show_home(q):
     await render(
         q,
-        "👋 Welcome to K-Drama Bot!\n\n"
-        "🎬 K-Drama aur 🎌 Anime chuno:",
+        "👋 Welcome!\n\nApni category chuno:",
         main_menu(admin(q.from_user))
     )
 
@@ -240,8 +298,8 @@ def main_menu(is_admin=False):
             InlineKeyboardButton("🕘 History", callback_data="history")
         ],
         [
-            InlineKeyboardButton("📩 Request", callback_data="request"),
-            InlineKeyboardButton("🎲 Random", callback_data="random")
+            InlineKeyboardButton("🎲 Random", callback_data="random"),
+            InlineKeyboardButton("📩 Request", callback_data="request")
         ]
     ])
     if is_admin:
@@ -272,8 +330,12 @@ def admin_menu():
             InlineKeyboardButton("🗑 Category Delete", callback_data="a:catdel")
         ],
         [
-            InlineKeyboardButton("📢 Channel Add", callback_data="a:chadd"),
-            InlineKeyboardButton("🗑 Channel Delete", callback_data="a:chdel")
+            InlineKeyboardButton("🖼 Category DP", callback_data="a:catdp"),
+            InlineKeyboardButton("📢 Channel Add", callback_data="a:chadd")
+        ],
+        [
+            InlineKeyboardButton("🗑 Channel Delete", callback_data="a:chdel"),
+            InlineKeyboardButton("🔁 Force Join", callback_data="a:force")
         ],
         [
             InlineKeyboardButton("🔥 Trending", callback_data="a:trend"),
@@ -288,8 +350,16 @@ def admin_menu():
             InlineKeyboardButton("🕘 User History", callback_data="a:hist")
         ],
         [
+            InlineKeyboardButton("🚫 Block User", callback_data="a:block"),
+            InlineKeyboardButton("✅ Unblock User", callback_data="a:unblock")
+        ],
+        [
             InlineKeyboardButton("📤 Export Data", callback_data="a:export"),
             InlineKeyboardButton("📥 Import Data", callback_data="a:import")
+        ],
+        [
+            InlineKeyboardButton("🖼 Bot Profile", callback_data="a:profile"),
+            InlineKeyboardButton("💾 Backup Now", callback_data="a:backup")
         ],
         [InlineKeyboardButton("🔙 Home", callback_data="home")]
     ])
@@ -304,9 +374,11 @@ async def show_admin(q):
     text = (
         "🛠 ADMIN PANEL\n\n"
         f"👥 Users: {len(data['users'])}\n"
+        f"🚫 Blocked: {len(data['blocked'])}\n"
         f"🎬 Items: {len(data['items'])}\n"
         f"📩 Requests: {len(data['requests'])}\n"
         f"📢 Channels: {len(data['channels'])}\n"
+        f"🔁 Force Join: {'ON' if data.get('force_join', True) else 'OFF'}\n"
         f"⏳ Delete Time: {data['delete_time']} sec"
         f"{top_txt}"
     )
@@ -329,7 +401,7 @@ async def show_category(q, cat):
     await render(
         q,
         "📂 " + data["categories"][cat] + "\n\n"
-        + ("Drama/Anime chuno:" if len(rows) > 1 else "❌ Abhi koi item available nahi hai."),
+        + ("Content chuno:" if len(rows) > 1 else "❌ Abhi koi content available nahi hai."),
         kb(rows)
     )
 
@@ -341,10 +413,9 @@ async def show_category(q, cat):
 async def show_item(q, iid):
     item = get_item(iid)
     if not item:
-        await render(q, "❌ Drama nahi mila.", main_menu(admin(q.from_user)))
+        await render(q, "❌ Content nahi mila.", main_menu(admin(q.from_user)))
         return
-    qualities = item.get("qualities", {})
-    available = [x for x in ["480p", "720p", "1080p"] if qualities.get(x)]
+    available = get_available_qualities(item)
     views = data["views"].get(iid, 0)
     caption = (
         f"🎬 {item_name(iid, item)}\n\n"
@@ -391,21 +462,26 @@ async def show_item(q, iid):
 async def show_quality(q, iid):
     item = get_item(iid)
     if not item:
-        await render(q, "❌ Drama nahi mila.", main_menu())
+        await render(q, "❌ Content nahi mila.", main_menu())
         return
+    available = get_available_qualities(item)
     rows = []
-    row = []
-    for quality in ["480p", "720p", "1080p"]:
-        if item.get("qualities", {}).get(quality):
-            row.append(InlineKeyboardButton(quality, callback_data=f"send:{iid}:{quality}"))
-    if row:
-        rows.append(row)
+    if available:
+        rows.append([
+            InlineKeyboardButton(x, callback_data=f"send:{iid}:{x}")
+            for x in available
+        ])
     rows.append(back("item:" + iid))
-    await render(q, f"📺 {item_name(iid, item)}\n\nQuality Chuno:", kb(rows))
+    await render(
+        q,
+        f"📺 {item_name(iid, item)}\n\n"
+        + ("Quality Chuno:" if available else "❌ Koi quality available nahi hai."),
+        kb(rows)
+    )
 
 
 # =====================================
-# DELETE EPISODES
+# AUTO DELETE
 # =====================================
 
 async def auto_delete(bot, chat_id, message_id, seconds):
@@ -421,6 +497,8 @@ async def auto_delete(bot, chat_id, message_id, seconds):
 # =====================================
 
 async def check_join(bot, user_id):
+    if not data.get("force_join", True):
+        return True
     if not data["channels"]:
         return True
     for channel in data["channels"]:
@@ -452,14 +530,13 @@ async def force_join(q, iid, quality):
     await render(
         q,
         "⚠️ Pehle Channel Join Karo!\n\n"
-        "Sabhi channels join karne ke baad "
-        "Join Kar Liya dabao.",
+        "Sabhi channels join karne ke baad Join Kar Liya dabao.",
         kb(rows)
     )
 
 
 # =====================================
-# VIEW TRACKING + HISTORY
+# TRACKING
 # =====================================
 
 def track_view(user_id, iid, quality):
@@ -477,13 +554,13 @@ def track_view(user_id, iid, quality):
 
 
 # =====================================
-# SEND ALL EPISODES
+# SEND EPISODES
 # =====================================
 
 async def send_episodes(q, context, iid, quality):
     item = get_item(iid)
     if not item:
-        await render(q, "❌ Drama available nahi hai.")
+        await render(q, "❌ Content available nahi hai.")
         return
     episodes = item.get("qualities", {}).get(quality, [])
     if not episodes:
@@ -502,8 +579,7 @@ async def send_episodes(q, context, iid, quality):
     status = await context.bot.send_message(
         q.from_user.id,
         f"⏳ {item_name(iid, item)} - {quality}\n"
-        f"Total Episodes: {len(episodes)}\n\n"
-        "Sending..."
+        f"Total Episodes: {len(episodes)}\n\nSending..."
     )
     success = 0
     for index, episode in enumerate(episodes, 1):
@@ -535,8 +611,7 @@ async def send_episodes(q, context, iid, quality):
         pass
     await context.bot.send_message(
         q.from_user.id,
-        f"✅ Complete!\n\n"
-        f"Successful: {success}/{len(episodes)}",
+        f"✅ Complete!\n\nSuccessful: {success}/{len(episodes)}",
         reply_markup=kb([
             [InlineKeyboardButton("🔙 Drama", callback_data="item:" + iid)],
             [InlineKeyboardButton("🏠 Home", callback_data="home")]
@@ -590,20 +665,12 @@ async def confirm_delete(q, action, key):
 
 
 # =====================================
-# TRENDING (AUTO + MANUAL)
+# TRENDING
 # =====================================
 
 def get_trending():
-    ranked = sorted(
-        data["views"].items(),
-        key=lambda x: x[1],
-        reverse=True
-    )
-    result = []
-    for iid, cnt in ranked:
-        if get_item(iid):
-            result.append((iid, cnt))
-    return result[:10]
+    ranked = sorted(data["views"].items(), key=lambda x: x[1], reverse=True)
+    return [(iid, cnt) for iid, cnt in ranked if get_item(iid)][:10]
 
 
 async def show_trending(q):
@@ -611,8 +678,7 @@ async def show_trending(q):
     if not trending:
         await render(
             q,
-            "🔥 TRENDING\n\nAbhi koi views nahi hain.\n"
-            "Jab log drama dekhenge, trending auto update hogi.",
+            "🔥 TRENDING\n\nAbhi koi views nahi hain.",
             kb([back("home")])
         )
         return
@@ -637,7 +703,7 @@ async def show_trending(q):
 async def show_history(q, user_id):
     hist = data["history"].get(str(user_id), [])
     if not hist:
-        await render(q, "🕘 HISTORY\n\nAbhi tak koi drama nahi dekha.", kb([back("home")]))
+        await render(q, "🕘 HISTORY\n\nAbhi tak koi content nahi dekha.", kb([back("home")]))
         return
     lines = ["🕘 Your History\n"]
     rows = []
@@ -655,16 +721,17 @@ async def show_history(q, user_id):
 
 
 # =====================================
-# ADMIN STATS
+# STATS
 # =====================================
 
 async def show_stats(q):
     lines = ["📊 STATS\n"]
     lines.append(f"👥 Users: {len(data['users'])}")
+    lines.append(f"🚫 Blocked: {len(data['blocked'])}")
     lines.append(f"🎬 Items: {len(data['items'])}")
     lines.append(f"📩 Requests: {len(data['requests'])}")
     lines.append(f"📢 Channels: {len(data['channels'])}\n")
-    lines.append("🔥 TOP DRAMA:")
+    lines.append("🔥 TOP CONTENT:")
     top = get_trending()
     if top:
         for idx, (iid, cnt) in enumerate(top, 1):
@@ -672,7 +739,7 @@ async def show_stats(q):
     else:
         lines.append("Abhi koi views nahi.")
     lines.append("\n📺 QUALITY VIEWS:")
-    for ql in ["480p", "720p", "1080p"]:
+    for ql in QUALITY_LIST:
         lines.append(f"{ql}: {data['quality_views'].get(ql, 0)}")
     await render(q, "\n".join(lines), kb([back("admin")]))
 
@@ -683,7 +750,7 @@ async def show_admin_history(q):
     for uid_str, hist in data["history"].items():
         if not hist:
             continue
-        lines.append(f"👤 User {uid_str}: {len(hist)} dramas")
+        lines.append(f"👤 User {uid_str}: {len(hist)} items")
         rows.append([InlineKeyboardButton(f"👤 {uid_str} ({len(hist)})", callback_data="ahist:" + uid_str)])
     rows.append(back("admin"))
     if len(lines) == 1:
@@ -703,8 +770,7 @@ async def delete_command(update, context):
         rows.append([InlineKeyboardButton(name, callback_data="delcmd:cat:" + code)])
     rows.append([InlineKeyboardButton("🔙 Cancel", callback_data="home")])
     await update.message.reply_text(
-        "🗑 DELETE SYSTEM\n\n"
-        "Pehle Category chuno:",
+        "🗑 DELETE SYSTEM\n\nPehle Category chuno:",
         reply_markup=kb(rows)
     )
 
@@ -723,8 +789,7 @@ async def delete_cmd_category(q, cat):
         return
     await render(
         q,
-        f"🗑 {data['categories'][cat]}\n\n"
-        "Kis item ka saara data delete karna hai?",
+        f"🗑 {data['categories'][cat]}\n\nKis item ka saara data delete karna hai?",
         kb(rows)
     )
 
@@ -739,7 +804,7 @@ async def delete_cmd_item(q, iid):
         f"⚠️ Confirm Delete?\n\n"
         f"🎬 {item_name(iid, item)}\n"
         f"Category: {data['categories'].get(item_cat(iid, item), item_cat(iid, item))}\n"
-        f"Qualities: {', '.join([x for x in ['480p','720p','1080p'] if item.get('qualities',{}).get(x)]) or 'None'}\n\n"
+        f"Qualities: {', '.join(get_available_qualities(item)) or 'None'}\n\n"
         f"Saara data delete ho jayega.",
         kb([
             [InlineKeyboardButton("✅ Yes, Delete", callback_data="delcmd:confirm:" + iid)],
@@ -768,14 +833,13 @@ async def delete_cmd_confirm(q, iid):
 
 
 # =====================================
-# EXTRA: RANDOM DRAMA + EXPORT/IMPORT
+# RANDOM + EXPORT + IMPORT + BACKUP
 # =====================================
 
 async def show_random(q):
-    import random
     iids = list(data["items"].keys())
     if not iids:
-        await render(q, "❌ Abhi koi drama nahi hai.", kb([back("home")]))
+        await render(q, "❌ Abhi koi content nahi hai.", kb([back("home")]))
         return
     iid = random.choice(iids)
     await show_item(q, iid)
@@ -798,6 +862,65 @@ async def export_data(q):
         await render(q, "❌ Export error.", kb([back("admin")]))
 
 
+async def backup_now(q, context):
+    try:
+        text = json.dumps(data, indent=2, ensure_ascii=False)
+        fname = f"backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+        with open("/tmp/" + fname, "w", encoding="utf-8") as f:
+            f.write(text)
+        chat_id = int(BACKUP_CHAT_ID) if BACKUP_CHAT_ID else q.from_user.id
+        with open("/tmp/" + fname, "rb") as f:
+            await context.bot.send_document(
+                chat_id=chat_id,
+                document=f,
+                filename=fname,
+                caption=f"💾 Backup {datetime.now().isoformat()}"
+            )
+        await render(q, "✅ Backup admin ko bhej diya.", kb([back("admin")]))
+    except Exception:
+        log.exception("Backup error")
+        await render(q, "❌ Backup fail hua.", kb([back("admin")]))
+
+
+async def daily_backup_loop(app):
+    while True:
+        try:
+            now = datetime.now()
+            target = now.replace(hour=BACKUP_HOUR, minute=0, second=0, microsecond=0)
+            if target <= now:
+                target += timedelta(days=1)
+            wait = (target - now).total_seconds()
+            await asyncio.sleep(wait)
+            chat_id = int(BACKUP_CHAT_ID) if BACKUP_CHAT_ID else data.get("admin_id")
+            if not chat_id:
+                continue
+            text = json.dumps(data, indent=2, ensure_ascii=False)
+            fname = f"backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+            with open("/tmp/" + fname, "w", encoding="utf-8") as f:
+                f.write(text)
+            with open("/tmp/" + fname, "rb") as f:
+                await app.bot.send_document(
+                    chat_id=chat_id,
+                    document=f,
+                    filename=fname,
+                    caption="💾 Auto Daily Backup"
+                )
+        except Exception:
+            log.exception("Daily backup error")
+            await asyncio.sleep(3600)
+
+
+# =====================================
+# CANCEL FLOW
+# =====================================
+
+async def cancel_flow_cb(q, context):
+    context.user_data.pop("flow", None)
+    context.user_data.pop("waiting_search", None)
+    context.user_data.pop("waiting_request", None)
+    await render(q, "✅ Flow cancel ho gaya.", main_menu(admin(q.from_user)))
+
+
 # =====================================
 # CALLBACK HANDLER
 # =====================================
@@ -807,6 +930,9 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     d = q.data or ""
     try:
         await q.answer()
+        if d == "cancel_flow":
+            await cancel_flow_cb(q, context)
+            return
         if d == "home":
             await show_home(q)
             return
@@ -892,11 +1018,11 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         if d == "search":
             context.user_data["waiting_search"] = True
-            await render(q, "🔍 Drama ka naam bhejo:")
+            await render(q, "🔍 Content ka naam bhejo:", kb([cancel_btn()]))
             return
         if d == "request":
             context.user_data["waiting_request"] = True
-            await render(q, "📩 Drama/Anime ka naam bhejo:")
+            await render(q, "📩 Content ka naam bhejo:", kb([cancel_btn()]))
             return
         if d == "trending":
             await show_trending(q)
@@ -947,9 +1073,9 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     rows.append([InlineKeyboardButton(label[:60], callback_data="adde:" + iid)])
                 rows.append(back("admin"))
                 if len(rows) == 1:
-                    await render(q, "❌ Koi drama nahi hai.", kb([back("admin")]))
+                    await render(q, "❌ Koi content nahi hai.", kb([back("admin")]))
                     return
-                await render(q, "➕ Add Episode — Drama chuno:", kb(rows))
+                await render(q, "➕ Add Episode — Content chuno:", kb(rows))
                 return
             if action == "copy":
                 rows = []
@@ -957,7 +1083,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     label = f"[{data['categories'].get(item_cat(iid, item), item_cat(iid, item))}] {item_name(iid, item)}"
                     rows.append([InlineKeyboardButton(label[:60], callback_data="copy:" + iid)])
                 rows.append(back("admin"))
-                await render(q, "📋 Copy Quality — Drama chuno:", kb(rows))
+                await render(q, "📋 Copy Quality — Content chuno:", kb(rows))
                 return
             if action == "edit":
                 await admin_item_list(q, "edit")
@@ -968,36 +1094,41 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if action == "delq":
                 rows = []
                 for iid, item in data["items"].items():
-                    qs = [x for x in ["480p", "720p", "1080p"] if item.get("qualities", {}).get(x)]
-                    if qs:
+                    if get_available_qualities(item):
                         label = f"[{data['categories'].get(item_cat(iid, item), item_cat(iid, item))}] {item_name(iid, item)}"
                         rows.append([InlineKeyboardButton(label[:60], callback_data="delq:" + iid)])
                 rows.append(back("admin"))
-                await render(q, "🗑 Delete Quality — Drama chuno:", kb(rows))
+                await render(q, "🗑 Delete Quality — Content chuno:", kb(rows))
                 return
             if action == "dele":
                 rows = []
                 for iid, item in data["items"].items():
-                    qs = [x for x in ["480p", "720p", "1080p"] if item.get("qualities", {}).get(x)]
-                    if qs:
+                    if get_available_qualities(item):
                         label = f"[{data['categories'].get(item_cat(iid, item), item_cat(iid, item))}] {item_name(iid, item)}"
                         rows.append([InlineKeyboardButton(label[:60], callback_data="dele:" + iid)])
                 rows.append(back("admin"))
-                await render(q, "🗑 Delete Episode — Drama chuno:", kb(rows))
+                await render(q, "🗑 Delete Episode — Content chuno:", kb(rows))
                 return
             if action == "poster":
                 await admin_item_list(q, "poster")
                 return
             if action == "catadd":
                 context.user_data["flow"] = {"step": "newcat"}
-                await render(q, "Format:\ncode | Button Naam")
+                await render(q, "Format:\ncode | Button Naam\nExample: movie | 🎬 Movie", kb([cancel_btn()]))
                 return
             if action == "catdel":
                 await admin_category_list(q)
                 return
+            if action == "catdp":
+                rows = []
+                for code, name in data["categories"].items():
+                    rows.append([InlineKeyboardButton(name, callback_data="catdp:" + code)])
+                rows.append(back("admin"))
+                await render(q, "🖼 Kis category ki DP set karni hai?", kb(rows))
+                return
             if action == "chadd":
                 context.user_data["flow"] = {"step": "newch"}
-                await render(q, "📢 Channel username bhejo:\n@channel")
+                await render(q, "📢 Channel username bhejo:\n@channel", kb([cancel_btn()]))
                 return
             if action == "chdel":
                 rows = [
@@ -1006,6 +1137,15 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 ]
                 rows.append(back("admin"))
                 await render(q, "Channel Delete:", kb(rows))
+                return
+            if action == "force":
+                data["force_join"] = not data.get("force_join", True)
+                save()
+                await render(
+                    q,
+                    f"🔁 Force Join: {'ON' if data['force_join'] else 'OFF'}",
+                    kb([back("admin")])
+                )
                 return
             if action == "trend":
                 await show_trending(q)
@@ -1026,11 +1166,16 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
             if action == "time":
                 context.user_data["flow"] = {"step": "time"}
-                await render(q, "⏳ Delete time seconds mein bhejo:")
+                await render(q, "⏳ Delete time seconds mein bhejo:", kb([cancel_btn()]))
                 return
             if action == "broadcast":
                 context.user_data["flow"] = {"step": "broadcast"}
-                await render(q, "📣 Broadcast message bhejo:")
+                await render(
+                    q,
+                    "📣 Broadcast message bhejo.\n"
+                    "Text ya Photo (caption ke saath).",
+                    kb([cancel_btn()])
+                )
                 return
             if action == "stats":
                 await show_stats(q)
@@ -1038,39 +1183,75 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if action == "hist":
                 await show_admin_history(q)
                 return
+            if action == "block":
+                context.user_data["flow"] = {"step": "block_user"}
+                await render(q, "🚫 Kis user ko block karna hai? User ID bhejo:", kb([cancel_btn()]))
+                return
+            if action == "unblock":
+                context.user_data["flow"] = {"step": "unblock_user"}
+                await render(q, "✅ Kis user ko unblock karna hai? User ID bhejo:", kb([cancel_btn()]))
+                return
             if action == "export":
                 await export_data(q)
                 return
             if action == "import":
+                context.user_data["flow"] = {"step": "import_data"}
                 await render(
                     q,
-                    "📥 Import ke liye JSON data bhejo.\n"
-                    "Format: pura data JSON object.",
-                    kb([back("admin")])
+                    "📥 Import ke liye JSON data bhejo.\nPura data JSON object.",
+                    kb([cancel_btn()])
                 )
-                context.user_data["flow"] = {"step": "import_data"}
                 return
+            if action == "profile":
+                rows = [
+                    [InlineKeyboardButton("🖼 Set Bot Photo", callback_data="prof:photo")],
+                    [InlineKeyboardButton("✏️ Set About", callback_data="prof:about")],
+                    back("admin")
+                ]
+                await render(q, "🖼 BOT PROFILE SETTINGS:", kb(rows))
+                return
+            if action == "backup":
+                await backup_now(q, context)
+                return
+        if d.startswith("catdp:"):
+            cat = d.split(":", 1)[1]
+            context.user_data["flow"] = {"step": "catdp", "cat": cat}
+            await render(
+                q,
+                f"🖼 {data['categories'].get(cat, cat)} ki DP bhejo (photo):",
+                kb([cancel_btn()])
+            )
+            return
+        if d == "prof:photo":
+            context.user_data["flow"] = {"step": "bot_photo"}
+            await render(q, "🖼 Bot ki photo bhejo:", kb([cancel_btn()]))
+            return
+        if d == "prof:about":
+            context.user_data["flow"] = {"step": "bot_about"}
+            await render(q, "✏️ Bot ka About text bhejo:", kb([cancel_btn()]))
+            return
         if d.startswith("addcat:"):
             cat = d.split(":", 1)[1]
             if cat not in data["categories"]:
                 await render(q, "❌ Category nahi mili.")
                 return
             context.user_data["flow"] = {"step": "name", "cat": cat, "mode": "add"}
-            await render(q, "✏️ Drama ka naam bhejo:")
+            await render(q, "✏️ Content ka naam bhejo:", kb([cancel_btn()]))
             return
         if d.startswith("adde:"):
             iid = d.split(":", 1)[1]
             item = get_item(iid)
             if not item:
-                await render(q, "❌ Drama nahi mila.")
+                await render(q, "❌ Content nahi mila.")
                 return
-            missing = [x for x in ["480p", "720p", "1080p"] if not item.get("qualities", {}).get(x)]
-            if not missing:
-                await render(q, "✅ Saari Quality pehle se add hai.", kb([back("admin")]))
-                return
-            rows = [[InlineKeyboardButton(x, callback_data=f"addeq:{iid}:{x}")] for x in missing]
+            rows = [[InlineKeyboardButton(x, callback_data=f"addeq:{iid}:{x}")] for x in QUALITY_LIST]
             rows.append(back("admin"))
-            await render(q, f"➕ {item_name(iid, item)}\n\nBachi hui Quality chuno:", kb(rows))
+            await render(
+                q,
+                f"➕ {item_name(iid, item)}\n\n"
+                f"Quality chuno (episodes add karne ke liye):",
+                kb(rows)
+            )
             return
         if d.startswith("addeq:"):
             _, iid, quality = d.split(":", 2)
@@ -1079,18 +1260,22 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "iid": iid,
                 "quality": quality
             }
-            await render(q, "📹 Ab episodes forward karo.\nDone likho to save.")
+            await render(
+                q,
+                f"📹 {quality} ke episodes forward karo (bulk supported).\n"
+                f"Done likho to save.",
+                kb([cancel_btn()])
+            )
             return
         if d.startswith("copy:"):
             iid = d.split(":", 1)[1]
             item = get_item(iid)
             if not item:
-                await render(q, "❌ Drama nahi mila.")
+                await render(q, "❌ Content nahi mila.")
                 return
             rows = []
-            for ql in ["480p", "720p", "1080p"]:
-                if item.get("qualities", {}).get(ql):
-                    rows.append([InlineKeyboardButton("From " + ql, callback_data=f"copyq:{iid}:{ql}")])
+            for ql in get_available_qualities(item):
+                rows.append([InlineKeyboardButton("From " + ql, callback_data=f"copyq:{iid}:{ql}")])
             rows.append(back("admin"))
             await render(q, "📋 Kis Quality se copy karna hai?", kb(rows))
             return
@@ -1098,13 +1283,13 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             _, iid, quality = d.split(":", 2)
             item = get_item(iid)
             if not item:
-                await render(q, "❌ Drama nahi mila.")
+                await render(q, "❌ Content nahi mila.")
                 return
             src = item.get("qualities", {}).get(quality, [])
             if not src:
                 await render(q, "❌ Us quality mein episodes nahi hain.")
                 return
-            target = [x for x in ["480p", "720p", "1080p"] if x != quality and not item.get("qualities", {}).get(x)]
+            target = [x for x in QUALITY_LIST if x != quality and not item.get("qualities", {}).get(x)]
             if not target:
                 await render(q, "✅ Saari quality already filled hai.", kb([back("admin")]))
                 return
@@ -1116,7 +1301,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             _, iid, src_q, dst_q = d.split(":", 3)
             item = get_item(iid)
             if not item:
-                await render(q, "❌ Drama nahi mila.")
+                await render(q, "❌ Content nahi mila.")
                 return
             src = item.get("qualities", {}).get(src_q, [])
             if not src:
@@ -1130,12 +1315,11 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             iid = d.split(":", 1)[1]
             item = get_item(iid)
             if not item:
-                await render(q, "❌ Drama nahi mila.")
+                await render(q, "❌ Content nahi mila.")
                 return
             rows = []
-            for ql in ["480p", "720p", "1080p"]:
-                if item.get("qualities", {}).get(ql):
-                    rows.append([InlineKeyboardButton("🗑 " + ql, callback_data=f"delqq:{iid}:{ql}")])
+            for ql in get_available_qualities(item):
+                rows.append([InlineKeyboardButton("🗑 " + ql, callback_data=f"delqq:{iid}:{ql}")])
             rows.append(back("admin"))
             await render(q, f"🗑 {item_name(iid, item)}\n\nQuality chuno:", kb(rows))
             return
@@ -1162,12 +1346,11 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             iid = d.split(":", 1)[1]
             item = get_item(iid)
             if not item:
-                await render(q, "❌ Drama nahi mila.")
+                await render(q, "❌ Content nahi mila.")
                 return
             rows = []
-            for ql in ["480p", "720p", "1080p"]:
-                if item.get("qualities", {}).get(ql):
-                    rows.append([InlineKeyboardButton("📺 " + ql, callback_data=f"deleq:{iid}:{ql}")])
+            for ql in get_available_qualities(item):
+                rows.append([InlineKeyboardButton("📺 " + ql, callback_data=f"deleq:{iid}:{ql}")])
             rows.append(back("admin"))
             await render(q, f"🗑 {item_name(iid, item)}\n\nQuality chuno:", kb(rows))
             return
@@ -1175,7 +1358,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             _, iid, quality = d.split(":", 2)
             item = get_item(iid)
             if not item:
-                await render(q, "❌ Drama nahi mila.")
+                await render(q, "❌ Content nahi mila.")
                 return
             eps = item.get("qualities", {}).get(quality, [])
             rows = []
@@ -1257,7 +1440,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     await render(q, "❌ Item nahi mila.")
                     return
                 context.user_data["flow"] = {"step": "edit", "iid": key}
-                await render(q, "✏️ Nayi Story bhejo:")
+                await render(q, "✏️ Nayi Story bhejo:", kb([cancel_btn()]))
                 return
             await render(q, "✅ Delete operation complete!", kb([back("admin")]))
             return
@@ -1269,7 +1452,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await render(q, "✅ Channel delete ho gaya.", kb([back("admin")]))
             return
         await q.answer("Unknown button!", show_alert=True)
-    except Exception:
+    except Exception as e:
         log.exception("Button handler error")
         try:
             await q.answer("Error! Dobara try karo.", show_alert=True)
@@ -1286,6 +1469,8 @@ async def handle_message(update, context):
         msg = update.effective_message
         user = update.effective_user
         if not msg or not user:
+            return
+        if user.id in data.get("blocked", []):
             return
         add_user(user)
         txt = (msg.text or "").strip()
@@ -1314,11 +1499,12 @@ async def handle_message(update, context):
                 "id": uid(),
                 "text": txt,
                 "user": user.id,
-                "date": datetime.now().isoformat()
+                "date": datetime.now().isoformat(),
+                "status": "Pending"
             }
             data["requests"].append(request)
             save()
-            await msg.reply_text("✅ Request submit ho gayi!")
+            await msg.reply_text("✅ Request submit ho gayi! Status: Pending")
             if data.get("admin_id") and user.id != data.get("admin_id"):
                 try:
                     await context.bot.send_message(
@@ -1336,9 +1522,20 @@ async def handle_message(update, context):
             if not txt:
                 await msg.reply_text("Naam text mein bhejo.")
                 return
+            key = make_key(flow["cat"], txt)
+            existing = data["items"].get(key)
             flow["name"] = txt
-            flow["step"] = "desc"
-            await msg.reply_text("📖 Story bhejo:")
+            if existing:
+                flow["iid"] = key
+                flow["step"] = "quality_multi"
+                await msg.reply_text(
+                    f"✅ Ye content pehle se hai.\n\n"
+                    f"Ab nayi Quality add karo (comma se): 480p, 720p, 1080p, 4K\n"
+                    f"Ya 'all' likho."
+                )
+            else:
+                flow["step"] = "desc"
+                await msg.reply_text("📖 Story bhejo:")
             return
         if step == "desc":
             if not txt:
@@ -1348,24 +1545,25 @@ async def handle_message(update, context):
             flow["step"] = "quality_multi"
             await msg.reply_text(
                 "📺 Quality bhejo (ek ya zyada, comma se):\n"
-                "Example: 480p, 720p\n"
-                "Ya 'all' likho teeno ke liye."
+                "Example: 480p, 720p, 1080p, 4K\nYa 'all' likho."
             )
             return
         if step == "quality_multi":
             raw = txt.lower().replace(" ", "")
             if raw == "all":
-                qs = ["480p", "720p", "1080p"]
+                qs = list(QUALITY_LIST)
             else:
                 parts = [p.strip() for p in raw.split(",") if p.strip()]
                 qs = []
                 for p in parts:
                     if p in ("480", "720", "1080"):
                         p += "p"
-                    if p in ("480p", "720p", "1080p") and p not in qs:
+                    if p.upper() == "4K":
+                        p = "4K"
+                    if p in QUALITY_LIST and p not in qs:
                         qs.append(p)
             if not qs:
-                await msg.reply_text("❌ Valid quality bhejo (480p/720p/1080p).")
+                await msg.reply_text("❌ Valid quality bhejo (480p/720p/1080p/4K).")
                 return
             flow["qualities"] = qs
             flow["step"] = "poster"
@@ -1389,15 +1587,15 @@ async def handle_message(update, context):
                 item = {
                     "name": flow["name"],
                     "cat": flow["cat"],
-                    "desc": flow["desc"],
+                    "desc": flow.get("desc", ""),
                     "rating": "⭐ 9.0",
                     "poster": poster,
-                    "qualities": {"480p": [], "720p": [], "1080p": []}
+                    "qualities": {q: [] for q in QUALITY_LIST}
                 }
                 data["items"][key] = item
             else:
-                item["cat"] = flow["cat"]
-                item["desc"] = flow["desc"]
+                if flow.get("desc"):
+                    item["desc"] = flow["desc"]
                 if poster:
                     item["poster"] = poster
             flow["iid"] = key
@@ -1437,7 +1635,10 @@ async def handle_message(update, context):
                 return
             item = get_item(flow["iid"])
             if not item:
-                await msg.reply_text("❌ Drama nahi mila.")
+                await msg.reply_text("❌ Content nahi mila.")
+                return
+            if fid in all_episode_fids(item):
+                await msg.reply_text("⚠️ Ye episode pehle se add hai. Duplicate skip.")
                 return
             quality = flow["quality"]
             item["qualities"].setdefault(quality, [])
@@ -1456,7 +1657,7 @@ async def handle_message(update, context):
             iid = flow["iid"]
             if iid not in data["items"]:
                 context.user_data.pop("flow", None)
-                await msg.reply_text("❌ Drama nahi mila.")
+                await msg.reply_text("❌ Content nahi mila.")
                 return
             if not txt:
                 await msg.reply_text("Story text mein bhejo.")
@@ -1480,6 +1681,17 @@ async def handle_message(update, context):
                 await msg.reply_text("✅ Category added!")
             except ValueError:
                 await msg.reply_text("Format: code | Button Naam")
+            return
+        if step == "catdp":
+            if not msg.photo:
+                await msg.reply_text("Photo bhejo.")
+                return
+            cat = flow["cat"]
+            poster = msg.photo[-1].file_id
+            data.setdefault("category_dp", {})[cat] = poster
+            save()
+            context.user_data.pop("flow", None)
+            await msg.reply_text("✅ Category DP set ho gayi!")
             return
         if step == "newch":
             channel = txt.strip()
@@ -1514,24 +1726,78 @@ async def handle_message(update, context):
                 await msg.reply_text("❌ 1-86400 number bhejo.")
             return
         if step == "broadcast":
-            if not txt:
-                await msg.reply_text("Text message bhejo.")
-                return
             context.user_data.pop("flow", None)
             success = 0
             failed = 0
             await msg.reply_text("📣 Broadcast starting...")
-            for user_id in list(data["users"]):
-                try:
-                    await context.bot.send_message(user_id, "📣 Admin Message:\n\n" + txt)
-                    success += 1
-                except TelegramError:
-                    failed += 1
-                await asyncio.sleep(0.05)
+            if msg.photo:
+                photo = msg.photo[-1].file_id
+                caption = (msg.caption or txt or "")
+                for user_id in list(data["users"]):
+                    if user_id in data.get("blocked", []):
+                        continue
+                    try:
+                        await context.bot.send_photo(user_id, photo, caption=caption)
+                        success += 1
+                    except TelegramError:
+                        failed += 1
+                    await asyncio.sleep(0.05)
+            else:
+                if not txt:
+                    await msg.reply_text("Text ya photo bhejo.")
+                    return
+                for user_id in list(data["users"]):
+                    if user_id in data.get("blocked", []):
+                        continue
+                    try:
+                        await context.bot.send_message(user_id, "📣 Admin Message:\n\n" + txt)
+                        success += 1
+                    except TelegramError:
+                        failed += 1
+                    await asyncio.sleep(0.05)
             await msg.reply_text(
-                f"✅ Broadcast complete!\n"
-                f"Success: {success}\nFailed: {failed}"
+                f"✅ Broadcast complete!\nSuccess: {success}\nFailed: {failed}"
             )
+            return
+        if step == "block_user":
+            try:
+                target = int(txt)
+                if target not in data["blocked"]:
+                    data["blocked"].append(target)
+                    save()
+                context.user_data.pop("flow", None)
+                await msg.reply_text(f"🚫 User {target} block ho gaya.")
+            except ValueError:
+                await msg.reply_text("❌ Valid user ID bhejo.")
+            return
+        if step == "unblock_user":
+            try:
+                target = int(txt)
+                if target in data["blocked"]:
+                    data["blocked"].remove(target)
+                    save()
+                context.user_data.pop("flow", None)
+                await msg.reply_text(f"✅ User {target} unblock ho gaya.")
+            except ValueError:
+                await msg.reply_text("❌ Valid user ID bhejo.")
+            return
+        if step == "bot_photo":
+            if not msg.photo:
+                await msg.reply_text("Photo bhejo.")
+                return
+            data.setdefault("bot_profile", {})["photo"] = msg.photo[-1].file_id
+            save()
+            context.user_data.pop("flow", None)
+            await msg.reply_text("✅ Bot profile photo saved!")
+            return
+        if step == "bot_about":
+            if not txt:
+                await msg.reply_text("About text bhejo.")
+                return
+            data.setdefault("bot_profile", {})["about"] = txt
+            save()
+            context.user_data.pop("flow", None)
+            await msg.reply_text("✅ Bot about saved!")
             return
         if step == "import_data":
             try:
@@ -1549,7 +1815,7 @@ async def handle_message(update, context):
             except Exception:
                 await msg.reply_text("❌ Invalid JSON. Dobara bhejo.")
             return
-    except Exception:
+    except Exception as e:
         log.exception("Message error")
         try:
             await msg.reply_text("❌ Error aaya. Dobara try karo.")
@@ -1570,13 +1836,14 @@ async def pick_quality_cb(update, context):
             quality = d.split(":", 1)[1]
             flow = context.user_data.get("flow")
             if not flow or flow.get("step") != "pick_quality":
-                await q.answer("Flow expire ho gaya.", show_alert=True)
+                await q.answer("Session expire, /start dabao.", show_alert=True)
                 return
             flow["quality"] = quality
             flow["step"] = "add_ep_file"
             await render(
                 q,
-                f"📹 Ab {quality} ke episodes forward karo.\nDone likho to save."
+                f"📹 Ab {quality} ke episodes forward karo.\nDone likho to save.",
+                kb([cancel_btn()])
             )
             return
     except Exception:
@@ -1590,14 +1857,14 @@ async def pick_quality_cb(update, context):
 async def start(update, context):
     try:
         user = update.effective_user
+        if user.id in data.get("blocked", []):
+            return
         add_user(user)
         if admin(user):
             data["admin_id"] = user.id
             save()
         await update.message.reply_text(
-            "👋 Welcome to K-Drama Bot!\n\n"
-            "🎬 K-Drama | 🎌 Anime\n"
-            "Apni category chuno:",
+            "👋 Welcome to K-Drama Bot!\n\nApni category chuno:",
             reply_markup=main_menu(admin(user))
         )
     except Exception:
@@ -1622,6 +1889,11 @@ async def cancel(update, context):
 
 async def error_handler(update, context):
     log.error("Unhandled error", exc_info=context.error)
+    try:
+        if isinstance(update, Update) and update.effective_message:
+            await update.effective_message.reply_text("❌ Dobara try karo.")
+    except Exception:
+        pass
 
 
 # =====================================
@@ -1638,6 +1910,11 @@ def main():
     app.add_handler(CallbackQueryHandler(button))
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_message))
     app.add_error_handler(error_handler)
+
+    async def post_init(application):
+        asyncio.create_task(daily_backup_loop(application))
+
+    app.post_init = post_init
     print("K-Drama Bot Started!")
     print("Database: MongoDB")
     app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
